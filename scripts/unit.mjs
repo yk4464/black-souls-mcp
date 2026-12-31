@@ -30,6 +30,17 @@ const writeJson = async (directory, name, value, mtimeOffsetMs = 0) => {
   }
   return file;
 };
+// 演出和事件等待期间游戏仍会发布心跳，冻结快照会误触发 Windows 唤醒。
+const publishFrames = async (name, frames, durationMs, state) => {
+  const files = [];
+  for (const frame of frames) {
+    files.push(await writeJson(path.join(runtime, "state"), `state-${name}-${frame}.json`, {
+      ...state, frame, updated_at: now(),
+    }));
+    await new Promise((resolve) => setTimeout(resolve, durationMs / frames.length));
+  }
+  return files;
+};
 const answerNextQuery = async (response) => {
   const inbox = path.join(runtime, "inbox");
   const outbox = path.join(runtime, "outbox");
@@ -71,13 +82,14 @@ try {
     ...base,
     capabilities: ["state", "map", "input", "input_sequence"],
   });
-  await writeJson(path.join(runtime, "state"), "state-1.json", {
+  const publishMapState = () => writeJson(path.join(runtime, "state"), "state-1.json", {
     ...base,
     frame: 120,
     updated_at: now(),
     scene: { name: "Scene_Map" },
     player: { x: 14, y: 12 },
   });
+  await publishMapState();
   await writeJson(path.join(runtime, "map"), "map-1.json", {
     ...base,
     frame: 120,
@@ -114,7 +126,7 @@ try {
 
   // A skill the actor cannot pay for must be refused before any key is sent. Letting it
   // through makes the game buzz, commit nothing, and the call report a phantom success.
-  const battleState = await writeJson(path.join(runtime, "state"), "state-battle.json", {
+  const publishBattleState = () => writeJson(path.join(runtime, "state"), "state-battle.json", {
     ...base, frame: 130, updated_at: now(), scene: {
       name: "Scene_Battle",
       windows: [{ class: "Window_ActorCommand", active: true, index: 0, item_max: 4, col_max: 1, current_symbol: "attack" }],
@@ -130,9 +142,11 @@ try {
       skill_groups: [{ action: "skill", label: "Skills", skills: [{ index: 0, name: "Fireball", mp_cost: 20, tp_cost: 0, usable_now: false }] }],
     },
   };
+  const battleState = await publishBattleState();
   const refusal = battleAction("skill", 0, 0, 0, 8000);
   await answerNextQuery(optionsPayload);
   await assert.rejects(refusal, /Fireball.*cannot be used right now.*insufficient MP/s, "an unaffordable skill must be refused, not silently swallowed");
+  await publishBattleState();
   const unusableSkill = battleAction("skill", 0, 0, 0, 8000);
   await answerNextQuery({ ok: true, data: {
     ...optionsPayload.data, actor: { name: "Hero", mp: 80, mmp: 100, tp: 20 },
@@ -143,15 +157,19 @@ try {
     return true;
   });
   assert.deepEqual(await fs.readdir(path.join(runtime, "inbox")), [], "an unusable skill must not send any battle input");
+  await publishBattleState();
   const missing = battleAction("skill", 7, 0, 0, 8000);
   await answerNextQuery(optionsPayload);
   await assert.rejects(missing, /skill_index 7 does not exist/, "an out-of-range skill index must name the real list");
+  await publishBattleState();
   const absentMagic = battleAction("magic", 0, 0, 0, 8000);
   await answerNextQuery(optionsPayload);
   await assert.rejects(absentMagic, /no "magic" command/, "one skill type must not invent a second magic command");
+  await publishBattleState();
   const disabledItem = battleAction("item", 0, 0, 0, 8000);
   await answerNextQuery({ ok: true, data: { ...optionsPayload.data, commands: [{ index: 0, action: "item", symbol: "item", occurrence: 0, enabled: false }] } });
   await assert.rejects(disabledItem, /"item" command is disabled/, "disabled actor commands must be rejected before confirmation");
+  await publishBattleState();
   const charging = battleAction("skill", 0, 0, 0, 8000);
   await answerNextQuery({ ok: true, data: { available: false, reason: "no acting battler ready" } });
   await assert.rejects(charging, /no acting battler ready/, "ATB charge must not fall back to a different actor");
@@ -182,15 +200,17 @@ try {
   await answerNextQuery({ ok: true, data: { ...targetOptions.data, enemy_targets: [] } });
   await assert.rejects(unselectableTarget, /not targetable/, "the target index must follow the game's alive_members list");
   await fs.unlink(corpseState);
-  const guardState = await writeJson(path.join(runtime, "state"), "state-guard.json", {
-    ...base, frame: 140, updated_at: now(), scene: { name: "Scene_Battle", windows: [{ class: "Window_ActorCommand", active: true, index: 0, item_max: 1, col_max: 1, current_symbol: "guard", current_enabled: true }] },
+  const publishGuardState = (frame) => writeJson(path.join(runtime, "state"), "state-guard.json", {
+    ...base, frame, updated_at: now(), scene: { name: "Scene_Battle", windows: [{ class: "Window_ActorCommand", active: true, index: 0, item_max: 1, col_max: 1, current_symbol: "guard", current_enabled: true }] },
     message: { busy: false, choices: [] }, party: { members: [{ name: "Hero", hp: 100, mhp: 100 }] },
     battle: { active: true, turn: 5, enemies: [{ name: "Bat", hp: 30, dead: false }] },
   });
+  const guardState = await publishGuardState(140);
   const guard = battleAction("guard", 0, 0, 0, 8000);
   await answerNextQuery({ ok: true, data: { available: true, commands: [{ action: "guard", symbol: "guard", occurrence: 0, enabled: true }], enemy_targets: [] } });
   const guardConfirm = await answerNextQuery({ ok: true, frame: 141 });
   assert.match(guardConfirm, /confirm:1/);
+  await publishGuardState(141);
   const guardResult = await guard;
   assert.equal(guardResult.ok, true);
   assert.equal(guardResult.turn_before, guardResult.turn_after, "a reopened command window can mean another action slot; turn need not change");
@@ -204,28 +224,27 @@ try {
   const resolving = battleAction("guard", 0, 0, 0, 8000);
   await answerNextQuery({ ok: true, data: { available: true, commands: [{ action: "guard", symbol: "guard", occurrence: 0, enabled: true }] } });
   await answerNextQuery({ ok: true, frame: 146 });
-  const resolvingAnimation = await writeJson(path.join(runtime, "state"), "state-resolving-animation.json", {
-    ...base, frame: 147, updated_at: now(), scene: { name: "Scene_Battle", windows: [] },
+  const animationStates = await publishFrames("resolving-animation", [147, 148, 149, 150], 2300, {
+    ...base, scene: { name: "Scene_Battle", windows: [] },
     message: { busy: false }, party: { members: [{ name: "Hero", hp: 100 }] },
     battle: { active: true, turn: 5, enemies: [{ name: "Bat", hp: 30, dead: false }] },
   });
-  await new Promise((resolve) => setTimeout(resolve, 2300));
   const victoryState = await writeJson(path.join(runtime, "state"), "state-resolving-victory.json", {
-    ...base, frame: 148, updated_at: now(), scene: { name: "Scene_Battle", windows: [] },
+    ...base, frame: 151, updated_at: now(), scene: { name: "Scene_Battle", windows: [] },
     message: { busy: true, text: "Victory" }, party: { members: [{ name: "Hero", hp: 100 }] },
     battle: { active: true, turn: 6, enemies: [{ name: "Bat", hp: 0, dead: true }] },
   });
-  const settlementConfirm = await answerNextQuery({ ok: true, frame: 149 });
+  const settlementConfirm = await answerNextQuery({ ok: true, frame: 152 });
   assert.match(settlementConfirm, /confirm:1;wait:20/, "victory settlement must still receive confirmation");
   const settledState = await writeJson(path.join(runtime, "state"), "state-resolving-settled.json", {
-    ...base, frame: 150, updated_at: now(), scene: { name: "Scene_Map", windows: [], interpreter_running: false },
+    ...base, frame: 153, updated_at: now(), scene: { name: "Scene_Map", windows: [], interpreter_running: false },
     message: { busy: false }, party: { members: [{ name: "Hero", hp: 100 }] }, battle: { active: false, turn: 6, enemies: [] },
   });
   const resolvingResult = await resolving;
   assert.equal(resolvingResult.battle_ended, true, "battle settlement after two seconds must not be skipped");
   assert.equal(resolvingResult.battle_outcome, "victory", "the observed victory must survive the troop being cleared on the map");
   assert.equal(resolvingResult.message_pending, false);
-  await Promise.all([resolvingState, resolvingAnimation, victoryState, settledState].map((file) => fs.unlink(file)));
+  await Promise.all([resolvingState, ...animationStates, victoryState, settledState].map((file) => fs.unlink(file)));
   // 输入前已胜利时跳过指令选择，仍须推进胜利结算。
   const alreadyVictoryState = await writeJson(path.join(runtime, "state"), "state-already-victory.json", {
     ...base, frame: 150, updated_at: now(), scene: { name: "Scene_Battle", windows: [] },
@@ -355,6 +374,7 @@ try {
   assert.deepEqual(findPath(corridor, { x: 0, y: 0 }, { x: 2, y: 0 }, 6, new Set(["1,0"])), [], "an occupied event tile must block the route");
   corridor[1].passable.left = false;
   assert.deepEqual(findPath(corridor, { x: 0, y: 0 }, { x: 1, y: 0 }), [], "movement also requires reverse passability from the destination tile");
+  await publishMapState();
   const [variables, variablesCommand] = await Promise.all([
     queryVariables([1, 2]),
     answerNextQuery({ ok: true, data: { variables: { "1": 42, "2": "ready" } } }),
@@ -379,11 +399,14 @@ try {
     answerNextQuery({ ok: true, frame: 131 }),
   ]);
   assert.match(acceleratedInputCommand, /steps=dash_up:1;text_skip:3/);
+  const mapState = await publishMapState();
   await assert.rejects(
     () => sendSequence(Array.from({ length: 7 }, () => ({ wait_frames: 600 })), 500),
     /maximum is 3600/,
     "oversized sequences must be rejected before a command file is written",
   );
+  // Windows 上相邻快照的修改时间可能相同，重置用例不能读到地图的第 120 帧。
+  await fs.unlink(mapState);
 
   const preResetState = await writeJson(path.join(runtime, "state"), "state-pre-reset.json", {
     ...base, frame: 500, updated_at: now(), scene: { name: "Scene_Title" },
@@ -472,14 +495,16 @@ try {
   const stalledStart = Date.now();
   const stalledDialogue = advanceDialogue(undefined, 1, 30000);
   await answerNextQuery({ ok: true, frame: 522 });
-  const stalledEventState = await writeJson(path.join(runtime, "state"), "state-stalled-event.json", {
-    ...base, frame: 523, updated_at: now(), scene: { name: "Scene_Map", windows: [], interpreter_running: true },
-    message: { busy: false, text: "", choices: [] },
-  });
-  const stalledResult = await stalledDialogue;
+  const [stalledResult, stalledEventStates] = await Promise.all([
+    stalledDialogue,
+    publishFrames("stalled-event", [523, 524, 525, 526], 2400, {
+      ...base, scene: { name: "Scene_Map", windows: [], interpreter_running: true },
+      message: { busy: false, text: "", choices: [] },
+    }),
+  ]);
   assert.equal(stalledResult.dialogue_ended, false, "a running event can have a long gap between messages");
   assert.ok(Date.now() - stalledStart < 5000, "a running event must not occupy the full 30-second call timeout");
-  await Promise.all([stalledDialogueState, stalledEventState].map((file) => fs.unlink(file)));
+  await Promise.all([stalledDialogueState, ...stalledEventStates].map((file) => fs.unlink(file)));
 
   // 模拟移动事件离开快照范围，区分目标丢失与真实对话响应。
   for (const scenario of ["approach-disappeared", "confirm-disappeared", "dialogue"]) {
@@ -529,6 +554,7 @@ try {
     await Promise.all([fs.unlink(stateFile), fs.unlink(mapFile)]);
   }
 
+  await publishMapState();
   await fs.writeFile(path.join(runtime, "state", "state-corrupt.json"), "{broken", "utf8");
   const future = new Date(Date.now() + 1000);
   await fs.utimes(path.join(runtime, "state", "state-corrupt.json"), future, future);
