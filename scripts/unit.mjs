@@ -399,12 +399,14 @@ try {
     answerNextQuery({ ok: true, frame: 131 }),
   ]);
   assert.match(acceleratedInputCommand, /steps=dash_up:1;text_skip:3/);
-  await publishMapState();
+  const mapState = await publishMapState();
   await assert.rejects(
     () => sendSequence(Array.from({ length: 7 }, () => ({ wait_frames: 600 })), 500),
     /maximum is 3600/,
     "oversized sequences must be rejected before a command file is written",
   );
+  // Windows 上相邻快照的修改时间可能相同，重置用例不能读到地图的第 120 帧。
+  await fs.unlink(mapState);
 
   const preResetState = await writeJson(path.join(runtime, "state"), "state-pre-reset.json", {
     ...base, frame: 500, updated_at: now(), scene: { name: "Scene_Title" },
